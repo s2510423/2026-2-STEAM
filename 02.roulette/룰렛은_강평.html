@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>룰렛은 강평</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Do+Hyeon&display=swap" rel="stylesheet">
+<style>
+  /* 모든 수치·색상은 아래 <script>의 CONFIG.theme 에서 CSS 변수로 주입된다. */
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; }
+  .do-hyeon-regular { font-family: "Do Hyeon", sans-serif; font-weight: 400; font-style: normal; }
+  body {
+    background: var(--page-bg); color: var(--text-main);
+    font-synthesis: none; user-select: none; -webkit-user-select: none;
+  }
+  .bg-image {
+    position: fixed; right: 0; bottom: 0; z-index: 0;
+    height: var(--bg-height); width: var(--bg-width); max-width: none;
+    object-fit: contain; object-position: right bottom; pointer-events: none;
+    transform: scale(var(--bg-scale)); transform-origin: right bottom;
+  }
+  .bg-image[hidden] { display: none; }
+  .bg-overlay { position: fixed; inset: 0; z-index: 1; pointer-events: none; background: var(--overlay-gradient); }
+
+  .stage {
+    position: relative; z-index: 2; height: 100%; width: var(--stage-width);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: var(--stage-gap); padding: var(--stage-pad); text-align: center;
+  }
+  .title {
+    font-size: var(--title-size); line-height: var(--title-line); color: var(--text-main);
+    -webkit-text-stroke: var(--title-stroke) var(--title-stroke-color); paint-order: stroke fill;
+    text-shadow: var(--title-shadow);
+  }
+  .title .accent { color: var(--accent-blue); }
+
+  .wheel-wrap { position: relative; width: min(var(--wheel-size), var(--wheel-max-height), 100%); aspect-ratio: 1; }
+  #wheel { display: block; width: 100%; height: 100%; filter: drop-shadow(var(--wheel-shadow)); }
+  .pointer {
+    position: absolute; left: 50%; top: var(--pointer-top); transform: translateX(-50%); z-index: 3;
+    width: 0; height: 0;
+    border-left: calc(var(--pointer-width) / 2) solid transparent;
+    border-right: calc(var(--pointer-width) / 2) solid transparent;
+    border-top: var(--pointer-height) solid var(--pointer-color);
+    filter: drop-shadow(var(--pointer-glow));
+  }
+
+  .controls { display: flex; align-items: center; justify-content: center; gap: var(--controls-gap); }
+
+  .spin-btn {
+    display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;
+    width: var(--btn-width); height: var(--btn-height);
+    font: inherit; font-size: var(--btn-font-size); color: var(--btn-text); cursor: pointer;
+    padding: var(--btn-pad-y) var(--btn-pad-x); border: 0; border-radius: var(--btn-radius);
+    background: linear-gradient(var(--accent-neon-blue), var(--accent-blue));
+    box-shadow: 0 var(--btn-depth) 0 var(--btn-depth-color), var(--btn-glow);
+    transition: transform var(--transition-time);
+  }
+  .spin-btn:hover:not(:disabled) { transform: scale(var(--btn-hover-scale)); }
+  .spin-btn:active:not(:disabled) { transform: translateY(var(--btn-depth)) scale(1); box-shadow: var(--btn-glow); }
+  .spin-btn:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
+  .spin-btn:disabled { cursor: not-allowed; filter: var(--btn-disabled-filter); }
+
+  .result {
+    min-width: var(--result-min-width); padding: var(--result-pad);
+    background: var(--result-bg); border: var(--result-border); border-radius: var(--result-radius);
+  }
+  .result-value { font-size: var(--result-value-size); line-height: var(--title-line); color: var(--text-main); }
+  .result.pop .result-value { animation: pop var(--pop-duration) ease-out; }
+  @keyframes pop { from { transform: scale(var(--pop-from)); } to { transform: scale(1); } }
+
+  @media (prefers-reduced-motion: reduce) { .result.pop .result-value { animation: none; } }
+</style>
+</head>
+<body class="do-hyeon-regular">
+  <img id="bgImage" class="bg-image" alt="" draggable="false">
+  <div class="bg-overlay"></div>
+
+  <main class="stage">
+    <h1 class="title"><span id="titlePrefix"></span><span class="accent" id="titleAccent"></span></h1>
+    <div class="wheel-wrap">
+      <canvas id="wheel"></canvas>
+      <div class="pointer"></div>
+    </div>
+    <div class="controls">
+      <button id="spinBtn" class="spin-btn" type="button"></button>
+      <section class="result" id="result" aria-live="polite">
+        <div class="result-value" id="resultValue"></div>
+      </section>
+    </div>
+  </main>
+
+<script>
+'use strict';
+
+/* =====================================================================
+ * 0. 상수 — 수학/각도 단위 (의미가 고정된 값만 여기에 둔다)
+ * ===================================================================== */
+const ANGLE = Object.freeze({ FULL_TURN: 360, HALF_TURN: 180, QUARTER_TURN: 90 });
+const TAU = Math.PI * 2;
+const DEG_TO_RAD = Math.PI / ANGLE.HALF_TURN;
+const CANVAS_ZERO_OFFSET_DEG = -ANGLE.QUARTER_TURN; // 룰렛 0°(12시) → 캔버스 0°(3시) 변환
+
+/* =====================================================================
+ * 1. CONFIG — 모든 설정값 중앙 관리 (이 블록만 고치면 전체가 일관되게 동작)
+ * ===================================================================== */
+const COLORS = Object.freeze({
+  top: '#0B1F3A', mid: '#00B8FF', low: '#CBD5E1',
+  blue: '#00B8FF', neonBlue: '#38BDF8', deepBlue: '#0284C7',
+  yellow: '#FFD43B',
+  charcoal: '#0F172A', navy: '#0B1F3A', white: '#FFFFFF',
+  panel: 'rgba(8, 12, 30, 0.74)', muted: '#B6C2E0', shadow: 'rgba(0, 0, 0, 0.55)',
+});
+
+const CONFIG = Object.freeze({
+  texts: {
+    titlePrefix: '룰렛은 ', titleAccent: '강평',
+    spin: '돌리기', spinning: '도는 중...',
+    resultIdle: '?',                 // 결과 칸에는 '?' 또는 구간 라벨(상/중/하)만 표시
+  },
+
+  fonts: {
+    // 캔버스(룰렛 라벨)용. 화면 텍스트는 .do-hyeon-regular 클래스가 담당한다.
+    stack: "'Do Hyeon', sans-serif",
+    weight: 400,
+    loadSpec: '1em "Do Hyeon"',
+  },
+
+  /* 배경 이미지: 위에서부터 차례로 시도한다. 1안: HTML과 같은 폴더의 상대경로 */
+  background: {
+    sources: [
+      'https://i.namu.wiki/i/HX8b-QmkoipL_XrWZvKxcIDsSyF04gntS79yDT93iAYsLtPaGUQT2fEHH0b_7ehiRzHvJRnOuk7ZxYGID-9cSg.webp',
+      './룰렛은_강평.webp',
+    ],
+    height: '92vh',
+    width: 'auto',
+    scale: 0.95,
+    overlay: {                       // 어두운 비네트 오버레이
+      rgb: '4, 6, 18',
+      leftOpacity: 0.78,             // 룰렛이 놓이는 좌측을 가장 어둡게
+      midOpacity: 0.36, midStopPercent: 52,
+      rightOpacity: 0.05,            // 인물이 있는 우측은 거의 투명
+      vignetteOpacity: 0.65, vignetteInnerPercent: 58, vignetteCenter: '65% 45%',
+    },
+  },
+
+  canvas: { size: 640, minPixelRatio: 2 },
+
+  wheel: {
+    initialSectorId: '하',           // 시작 시 바늘이 가리키는 구간의 중앙
+    rimWidthRatio: 0.075, rimColor: COLORS.blue,
+    rimEdgeColor: COLORS.charcoal, rimEdgeWidthRatio: 0.008,
+    bulbCount: 24, bulbRadiusRatio: 0.011, bulbColors: [COLORS.white, COLORS.blue],
+    dividerColor: COLORS.white, dividerWidthRatio: 0.008,
+    labelRadiusRatio: 0.74, labelFontRatio: 0.15, labelStrokeWidthRatio: 0,
+    hubRadiusRatio: 0.11, hubColor: COLORS.blue, hubEdgeColor: COLORS.charcoal,
+    hubEdgeWidthRatio: 0.014, hubDotRatio: 0.035,
+  },
+
+  /* 시각 면적(visualRatio) 1:2:7  vs  실제 당첨 가중치(weight) 17:2:1 — 서로 독립 */
+  sectors: [
+    { id: '상', label: '상', visualRatio: 1, weight: 17, fill: COLORS.top, textColor: COLORS.blue, labelStroke: COLORS.navy },
+    { id: '중', label: '중', visualRatio: 2, weight: 2,  fill: COLORS.mid, textColor: COLORS.navy, labelStroke: COLORS.navy },
+    { id: '하', label: '하', visualRatio: 7, weight: 1,  fill: COLORS.low, textColor: COLORS.navy, labelStroke: COLORS.navy },
+  ],
+
+  result: {
+    textColor: COLORS.mid,           // 결과란 텍스트는 '중' 구간 색상으로 통일
+  },
+
+  pointer: { angleDeg: 0 },          // 12시 고정 (CSS 포인터 위치와 함께 바꿔야 함)
+
+  spin: {
+    extraTurnsMin: 6, extraTurnsMax: 8,   // 추가 회전 바퀴 수 (정수 범위)
+    durationMs: 5600,
+    easingExponent: 4,                    // 클수록 초반 급가속·후반 느린 감속
+    safeMarginRatio: 0.18,                // 구간 양 끝 안전 여백 (0 이상 0.5 미만)
+  },
+
+  scroll: { degPerPixel: 0.25, lineHeightPx: 16, pageHeightPx: 800 },
+
+  /* CSS 변수 주입 (색상, 크기, 간격, 시간 등) — 16:9 가로 와이드 화면 기준으로 vh 단위 사용 */
+  theme: {
+    '--page-bg': 'radial-gradient(circle at 75% 35%, #22306B 0%, #0A0F24 60%, #05070F 100%)',
+    '--text-main': COLORS.white, '--accent-blue': COLORS.blue, '--accent-neon-blue': COLORS.neonBlue,
+    '--stage-width': 'clamp(320px, 52vw, 1200px)', '--stage-gap': '1.6vh', '--stage-pad': '1.5vh 12px',
+    '--title-size': 'clamp(3rem, 11vh, 9rem)', '--title-line': '1.05',
+    '--title-stroke': '10px', '--title-stroke-color': COLORS.charcoal,
+    '--title-shadow': `0 6px 0 ${COLORS.charcoal}, 0 0 28px ${COLORS.neonBlue}, 0 0 60px ${COLORS.blue}`,
+    '--wheel-size': '1100px', '--wheel-max-height': '62vh', '--wheel-shadow': `0 14px 28px ${COLORS.shadow}`,
+    '--pointer-width': '6vh', '--pointer-height': '8vh', '--pointer-top': '-2.6vh',
+    '--pointer-color': COLORS.yellow,
+    '--pointer-glow': `0 0 10px ${COLORS.yellow}`,
+    '--controls-gap': '3vh',
+    '--btn-width': 'clamp(12rem, 24vw, 22rem)', '--btn-height': 'clamp(4.4rem, 10.5vh, 8.2rem)',
+    '--btn-font-size': 'clamp(2rem, 6vh, 4.5rem)', '--btn-pad-y': '0.2em', '--btn-pad-x': '1.2em',
+    '--btn-radius': '999px', '--btn-text': COLORS.charcoal, '--btn-depth': '0.8vh', '--btn-depth-color': COLORS.deepBlue,
+    '--btn-glow': `0 0 26px ${COLORS.neonBlue}`, '--btn-hover-scale': '1.05', '--btn-disabled-filter': 'grayscale(1) brightness(0.65)',
+    '--transition-time': '0.12s', '--focus-ring': `3px solid ${COLORS.white}`, '--focus-offset': '4px',
+    '--result-min-width': '14vh', '--result-pad': '0.5vh 2vh', '--result-bg': COLORS.panel,
+    '--result-border': `4px solid ${COLORS.blue}`, '--result-radius': '2vh',
+    '--result-value-size': 'clamp(3rem, 9vh, 7rem)',
+    '--pop-duration': '0.5s', '--pop-from': '1.9',
+  },
+});
+
+/* =====================================================================
+ * 2. 구간 데이터 — visualRatio 로 각도 범위를 만든다 (확률과 무관)
+ * ===================================================================== */
+function buildSectors(defs) {
+  const totalVisual = defs.reduce((sum, d) => sum + d.visualRatio, 0);
+  let cursorDeg = 0;
+  return Object.freeze(defs.map((d) => {
+    const spanDeg = (d.visualRatio / totalVisual) * ANGLE.FULL_TURN;
+    const sector = { ...d, startDeg: cursorDeg, endDeg: cursorDeg + spanDeg, spanDeg };
+    cursorDeg += spanDeg;
+    return sector;
+  }));
+}
+const SECTORS = buildSectors(CONFIG.sectors);
+
+/* =====================================================================
+ * 3. 추첨 로직 — weight 만 사용 (화면 각도와 무관)
+ * ===================================================================== */
+function pickWinnerByWeight(sectors, rng = Math.random) {
+  const totalWeight = sectors.reduce((sum, s) => sum + s.weight, 0);
+  let ticket = rng() * totalWeight;
+  for (const s of sectors) {
+    if (ticket < s.weight) return s;
+    ticket -= s.weight;
+  }
+  return sectors[sectors.length - 1];
+}
+
+/* =====================================================================
+ * 4. 각도 매핑 로직 — 당첨 구간 → 휠의 최종 회전각
+ *    룰렛 좌표: 12시 = 0°, 시계 방향 증가. 휠이 R° 회전하면
+ *    바늘(P°) 아래 놓인 휠 로컬 각도 = P - R
+ * ===================================================================== */
+const normalizeDeg = (deg) => ((deg % ANGLE.FULL_TURN) + ANGLE.FULL_TURN) % ANGLE.FULL_TURN;
+const randomInt = (min, max, rng = Math.random) => min + Math.floor(rng() * (max - min + 1));
+
+function pickStopAngleInSector(sector, rng = Math.random) {
+  const margin = sector.spanDeg * CONFIG.spin.safeMarginRatio;
+  const low = sector.startDeg + margin;
+  const high = sector.endDeg - margin;
+  return low + rng() * (high - low);
+}
+
+const rotationResidueFor = (localDeg) => normalizeDeg(CONFIG.pointer.angleDeg - localDeg);
+
+function sectorAtPointer(rotationDeg) {
+  const localDeg = normalizeDeg(CONFIG.pointer.angleDeg - rotationDeg);
+  return SECTORS.find((s) => localDeg >= s.startDeg && localDeg < s.endDeg) || SECTORS[SECTORS.length - 1];
+}
+
+function planFinalRotation(currentDeg, winner, rng = Math.random) {
+  const stopLocalDeg = pickStopAngleInSector(winner, rng);
+  const forwardDeg = normalizeDeg(rotationResidueFor(stopLocalDeg) - currentDeg);
+  const turns = randomInt(CONFIG.spin.extraTurnsMin, CONFIG.spin.extraTurnsMax, rng);
+  return currentDeg + turns * ANGLE.FULL_TURN + forwardDeg;
+}
+
+/* =====================================================================
+ * 5. 렌더링 로직 — Canvas (상태를 읽지 않고 rotationDeg 만 받아 그린다)
+ * ===================================================================== */
+const canvas = document.getElementById('wheel');
+const ctx = canvas.getContext('2d');
+
+function setupCanvas() {
+  const { size, minPixelRatio } = CONFIG.canvas;
+  const scale = Math.max(window.devicePixelRatio || 1, minPixelRatio);
+  canvas.width = canvas.height = Math.round(size * scale);
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+}
+
+function drawRim(center, outerR) {
+  const w = CONFIG.wheel, size = CONFIG.canvas.size;
+  ctx.beginPath(); ctx.arc(center, center, outerR, 0, TAU);
+  ctx.fillStyle = w.rimColor; ctx.fill();
+  ctx.lineWidth = size * w.rimEdgeWidthRatio; ctx.strokeStyle = w.rimEdgeColor; ctx.stroke();
+  const bulbOrbit = outerR * (1 - w.rimWidthRatio / 2);
+  for (let i = 0; i < w.bulbCount; i++) {
+    const a = (i / w.bulbCount) * TAU;
+    ctx.beginPath();
+    ctx.arc(center + Math.cos(a) * bulbOrbit, center + Math.sin(a) * bulbOrbit, size * w.bulbRadiusRatio, 0, TAU);
+    ctx.fillStyle = w.bulbColors[i % w.bulbColors.length]; ctx.fill();
+  }
+}
+
+function drawSector(s, radius) {
+  const a0 = (s.startDeg + CANVAS_ZERO_OFFSET_DEG) * DEG_TO_RAD;
+  const a1 = (s.endDeg + CANVAS_ZERO_OFFSET_DEG) * DEG_TO_RAD;
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, radius, a0, a1); ctx.closePath();
+  ctx.fillStyle = s.fill; ctx.fill();
+  ctx.lineWidth = CONFIG.canvas.size * CONFIG.wheel.dividerWidthRatio;
+  ctx.strokeStyle = CONFIG.wheel.dividerColor; ctx.lineJoin = 'round'; ctx.stroke();
+}
+
+function drawLabel(s, radius) {
+  const w = CONFIG.wheel, size = CONFIG.canvas.size;
+  const midRad = ((s.startDeg + s.endDeg) / 2 + CANVAS_ZERO_OFFSET_DEG) * DEG_TO_RAD;
+  const strokeWidth = size * w.labelStrokeWidthRatio;
+  ctx.save();
+  ctx.rotate(midRad);
+  ctx.translate(radius * w.labelRadiusRatio, 0);
+  ctx.rotate(ANGLE.QUARTER_TURN * DEG_TO_RAD);       // 글자 윗면이 바깥쪽을 향하도록
+  ctx.font = `${CONFIG.fonts.weight} ${size * w.labelFontRatio}px ${CONFIG.fonts.stack}`;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
+  if (strokeWidth > 0) {
+    ctx.lineWidth = strokeWidth; ctx.strokeStyle = s.labelStroke;
+    ctx.strokeText(s.label, 0, 0);
+  }
+  ctx.fillStyle = s.textColor; ctx.fillText(s.label, 0, 0);
+  ctx.restore();
+}
+
+function drawHub(center) {
+  const w = CONFIG.wheel, size = CONFIG.canvas.size;
+  ctx.beginPath(); ctx.arc(center, center, center * w.hubRadiusRatio, 0, TAU);
+  ctx.fillStyle = w.hubColor; ctx.fill();
+  ctx.lineWidth = size * w.hubEdgeWidthRatio; ctx.strokeStyle = w.hubEdgeColor; ctx.stroke();
+  ctx.beginPath(); ctx.arc(center, center, size * w.hubDotRatio, 0, TAU);
+  ctx.fillStyle = w.hubEdgeColor; ctx.fill();
+}
+
+function renderWheel(rotationDeg) {
+  const size = CONFIG.canvas.size, center = size / 2;
+  const innerR = center * (1 - CONFIG.wheel.rimWidthRatio);
+  ctx.clearRect(0, 0, size, size);
+  drawRim(center, center);
+  ctx.save();
+  ctx.translate(center, center);
+  ctx.rotate(rotationDeg * DEG_TO_RAD);
+  SECTORS.forEach((s) => drawSector(s, innerR));
+  SECTORS.forEach((s) => drawLabel(s, innerR));
+  ctx.restore();
+  drawHub(center);
+}
+
+/* =====================================================================
+ * 6. 회전 애니메이션 로직 — 이징 + rAF (결과 로직을 모른다)
+ * ===================================================================== */
+const easeOutPow = (t) => 1 - Math.pow(1 - t, CONFIG.spin.easingExponent);
+
+function animateRotation({ fromDeg, toDeg, durationMs, easing, onFrame, onDone }) {
+  const startedAt = performance.now();
+  const tick = (now) => {
+    const progress = Math.min(Math.max((now - startedAt) / durationMs, 0), 1);
+    onFrame(fromDeg + (toDeg - fromDeg) * easing(progress));
+    if (progress < 1) requestAnimationFrame(tick); else onDone();
+  };
+  requestAnimationFrame(tick);
+}
+
+/* =====================================================================
+ * 7. UI / 상태 / 이벤트
+ * ===================================================================== */
+const $ = (id) => document.getElementById(id);
+const ui = {
+  btn: $('spinBtn'), result: $('result'), value: $('resultValue'),
+
+  applyTheme() {
+    const root = document.documentElement.style;
+    const bg = CONFIG.background;
+    const vars = {
+      ...CONFIG.theme,
+      '--bg-height': bg.height,
+      '--bg-width': bg.width,
+      '--bg-scale': bg.scale,
+      '--overlay-gradient': buildOverlayGradient(bg.overlay),
+    };
+    Object.entries(vars).forEach(([name, val]) => root.setProperty(name, val));
+    const t = CONFIG.texts;
+    $('titlePrefix').textContent = t.titlePrefix; $('titleAccent').textContent = t.titleAccent;
+    this.setSpinning(false); this.clearResult();
+  },
+  setSpinning(on) {
+    this.btn.disabled = on;
+    this.btn.textContent = on ? CONFIG.texts.spinning : CONFIG.texts.spin;
+  },
+  showResult(sector) {
+    this.value.textContent = sector.label; this.value.style.color = CONFIG.result.textColor;
+    this.result.classList.remove('pop'); void this.result.offsetWidth; this.result.classList.add('pop');
+  },
+  clearResult() {
+    this.value.textContent = CONFIG.texts.resultIdle; this.value.style.color = '';
+    this.result.classList.remove('pop');
+  },
+};
+
+function buildOverlayGradient(o) {
+  const rgba = (a) => `rgba(${o.rgb}, ${a})`;
+  return `linear-gradient(to right, ${rgba(o.leftOpacity)} 0%, ${rgba(o.midOpacity)} ${o.midStopPercent}%, ${rgba(o.rightOpacity)} 100%),` +
+         `radial-gradient(ellipse at ${o.vignetteCenter}, transparent ${o.vignetteInnerPercent}%, ${rgba(o.vignetteOpacity)} 100%)`;
+}
+
+function loadBackground() {
+  const img = $('bgImage');
+  const sources = (CONFIG.background.sources || []).filter((s) => s && !s.startsWith('__'));
+  let index = 0;
+  img.onerror = () => { index += 1; if (index < sources.length) img.src = sources[index]; else img.hidden = true; };
+  if (sources.length) img.src = sources[index]; else img.hidden = true;
+}
+
+const state = { rotationDeg: 0, spinning: false };
+
+function startSpin() {
+  if (state.spinning) return;                         // 중복 클릭 방지
+  state.spinning = true; ui.setSpinning(true); ui.clearResult();
+
+  const winner = pickWinnerByWeight(SECTORS);         // 1) 실제 확률로 결과 먼저 결정
+  const finalDeg = planFinalRotation(state.rotationDeg, winner);  // 2) 그 구간 안쪽 각도로 정지 위치 계산
+
+  animateRotation({                                   // 3) 회전 연출
+    fromDeg: state.rotationDeg, toDeg: finalDeg,
+    durationMs: CONFIG.spin.durationMs, easing: easeOutPow,
+    onFrame: (deg) => renderWheel(deg),
+    onDone: () => {
+      state.rotationDeg = normalizeDeg(finalDeg);
+      renderWheel(state.rotationDeg);
+      const landed = sectorAtPointer(state.rotationDeg);  // 화면에서 실제로 가리키는 구간
+      console.assert(landed.id === winner.id, '시각 결과와 추첨 결과 불일치', landed.id, winner.id);
+      state.spinning = false; ui.setSpinning(false); ui.showResult(landed);
+    },
+  });
+}
+
+function onWheelScroll(e) {
+  e.preventDefault();
+  if (state.spinning) return;
+  const unit = e.deltaMode === WheelEvent.DOM_DELTA_LINE ? CONFIG.scroll.lineHeightPx
+             : e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? CONFIG.scroll.pageHeightPx : 1;
+  state.rotationDeg = normalizeDeg(state.rotationDeg + e.deltaY * unit * CONFIG.scroll.degPerPixel);
+  renderWheel(state.rotationDeg);
+  ui.clearResult();                                   // 바늘 위치가 바뀌었으므로 이전 결과 초기화
+}
+
+function init() {
+  ui.applyTheme();
+  setupCanvas();
+  loadBackground();
+  const initial = SECTORS.find((s) => s.id === CONFIG.wheel.initialSectorId) || SECTORS[0];
+  state.rotationDeg = rotationResidueFor((initial.startDeg + initial.endDeg) / 2);
+  renderWheel(state.rotationDeg);
+  if (document.fonts && document.fonts.load) {         // 웹폰트 로드 후 라벨 다시 그리기
+    document.fonts.load(CONFIG.fonts.loadSpec).catch(() => {}).then(() => renderWheel(state.rotationDeg));
+  }
+  ui.btn.addEventListener('click', startSpin);
+  window.addEventListener('wheel', onWheelScroll, { passive: false });
+}
+init();
+</script>
+</body>
+</html>
